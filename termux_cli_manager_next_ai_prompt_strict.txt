@@ -1,0 +1,195 @@
+Handover & FIX ORDER (STRICT) — termux_cli_manager.py
+================================================================
+This is a strict, no-excuses handover to a more advanced agent. The file
+`termux_cli_manager.py` was uploaded and is currently broken, inconsistent,
+and partially duplicated. The next AI MUST fix it completely and deliver
+a production-ready script and tests.
+
+**LOCATION OF UPLOADED FILE**
+- Use the uploaded file available to you as `/mnt/data/termux_cli_manager.py`
+  (or read the conversation / uploaded assets). Start by loading and
+  parsing that exact file — do not regenerate from memory.
+
+**OBSERVED CRITICAL PROBLEMS (examples taken from the uploaded file)**
+You must examine the file and fix these classes of problems. Examples (citations included)
+are just pointers — scan the entire file for the same patterns and fix every occurrence.
+
+1. Variable-order / undefined variables (fatal)
+   - `GEMINI_AUTOPATCH = CONFIG_DIR / "gemini-auto-patch.js"` appears **before**
+     `CONFIG_DIR` is defined. Fix variable ordering so constants are defined
+     before use. See snippet in uploaded file. fileciteturn2file5
+
+2. Syntax corruption / accidental concatenation (fatal)
+   - There are places where tokens merge (e.g. `return Falsedef write_gemini_autopatch(...)`)
+     producing invalid Python. Find and correct all such corruptions. fileciteturn2file18
+
+3. Broken string escaping and malformed JS templates (fatal)
+   - Many JavaScript template strings embedded as Python strings are incorrectly escaped:
+     - `gemini_dir_escaped = str(GEMINI_DIR).replace('\', '\\')` — invalid escaping in current file.
+     - `new_block = "import { runRipgrep } from "../../qwen-rg-wrapper.js";` — broken quotes and newlines.
+     - Lines like `QWEN_AUTOPATCH.` terminate abruptly.
+     Fix all escaping and use safe construction techniques (e.g. `json.dumps()`, Python's triple quotes,
+     or writing files byte-by-byte to avoid backslash hell). See examples. fileciteturn2file18 fileciteturn2file7
+
+4. Duplicate / inconsistent function definitions and drift
+   - The script contains multiple versions of the same functions (e.g. different copies of
+     `fix_node_gyp_on_android`, `build_ripgrep_from_source`, `safe_write`, etc.). Consolidate to a single,
+     well-tested implementation. fileciteturn2file16 fileciteturn2file5
+
+5. Postinstall merging is fragile / inconsistent API usage
+   - The script defines `merge_postinstall_hook()` / `remove_postinstall_hook()` but later calls
+     `add_postinstall_hook()` or `add_postinstall_hook(GEMINI_DIR, autopatch)` which doesn't exist.
+     Fix the API, keep one clear function for merging (idempotent), and use JSON parsing (not naive string replace).
+     Example usage found in file. fileciteturn2file13
+
+6. Qwen autopatch/wrapper write logic incomplete
+   - The `write_qwen_autopatch` and `write_gemini_autopatch` functions contain truncated code and
+     trailing syntax errors (e.g. `QWEN_AUTOPATCH.`). Ensure these functions write correct JS files,
+     are idempotent, and the generated JS runs without syntax errors. fileciteturn2file10
+
+7. Broken patch logic / string replacement assumptions
+   - The approach to patching JS uses fragile string pattern matching and ad-hoc replacements.
+     Replace this with a robust sequence:
+       a) read file,
+       b) assert presence/absence via deterministic checks,
+       c) perform minimal, well-documented textual edits using safe regex with escapes,
+       d) write a backup, then write the new content atomically.
+     See `patch_gemini_download_ripgrep` snippets. fileciteturn2file18
+
+8. Incomplete dry-run support & inconsistent parameter passing
+   - Several functions are missing `dry_run` parameters but are called with `dry_run=`. Normalize signatures,
+     ensure every operation respects `dry_run` and that `--dry-run` produces a full simulation (including diffs).
+
+9. Logging & error reporting shortcomings
+   - The script logs but does not capture full stderr in several failure modes. Improve logging (RotatingFileHandler),
+     and ensure every exception includes the stdout/stderr of failing subprocesses.
+
+10. Command execution risks
+   - The `run()` helper uses `shell=True` everywhere and directly interpolates untrusted values.
+     Prefer `subprocess.run([...], shell=False)` with argument lists when possible. Sanitize inputs.
+
+11. Build ripgrep flow needs hardening
+   - The cargo build flow is present but fragile for Termux cross-builds. Make it:
+     - Detect Rust/cargo, optionally install,
+     - Clone into a temp dir,
+     - Build with `cargo build --release`,
+     - Verify the built binary,
+     - Install to `$PREFIX/bin/rg` atomically,
+     - Provide detailed logs & fail-safe rollback.
+
+12. Verification & acceptance criteria absent
+   - Add robust verification steps after patching:
+     - `gemini --version` and `gemini --help` must return expected output (capture both stdout/stderr).
+     - Ensure `rg` exists and is executable.
+     - Assert patched JS files contain a clear marker like `// patched-by-termux_cli_manager` to avoid re-patching.
+
+13. Tests missing
+   - Add an automated test suite (a minimal `tests/` directory) that:
+     - Runs `python -m py_compile` on the script.
+     - Executes `python termux_cli_manager.py --dry-run --patch-both` against a mocked temp directory structure
+       (create a fake `node_modules/@joshua.litt/get-ripgrep/dist/downloadRipGrep.js` etc) and asserts expected modifications.
+     - Runs `flake8` or `pylint` (or both) and fails if issues are present.
+
+**MANDATORY FIX TASKS (in priority order)**
+1. **Stop and do not return partial code.** This task is PASS/FAIL. Partial fixes are unacceptable.
+2. Parse the existing file, identify and remove duplicate function blocks. Produce a single canonical script.
+3. Fix all syntax errors — ensure `python -m py_compile termux_cli_manager.py` succeeds.
+4. Define constants (`CONFIG_DIR`, `NPM_PREFIX`, `NPM_GLOBAL`, etc.) **before** they are referenced.
+5. Re-implement `safe_write()` and `backup_file()` so they are atomic, robust, and include `dry_run` behavior.
+6. Re-implement `run()` to:
+   - accept `args` as list or string,
+   - default to `shell=False` where possible,
+   - capture stdout/stderr securely,
+   - always return a structured result object,
+   - raise useful exceptions with captured stdout/stderr if `check=True`.
+7. Rework Gemini patching:
+   - For each file named `downloadRipGrep.js` under the gemini package, apply a minimal insertion:
+     - Insert platform case:
+       ```
+       case 'android':
+           console.info('Using system ripgrep from PATH on Android');
+           return 'system-installed';
+       ```
+     - Inject at top of `downloadRipGrep`:
+       ```
+       const target = getTarget();
+       if (target === 'system-installed') {
+           console.info('Skipping ripgrep download, using rg from PATH');
+           return;
+       }
+       ```
+     - Add marker comment `// patched-by-termux_cli_manager`.
+     - Back up file with timestamped .bak before writing.
+   - Use a robust regex to find and replace the `throw new VError('Unknown platform: ' + platform);` block (do not rely on exact whitespace).
+   - Verify the JS syntax after the patch (basic check: `node -e "require('<path>')"` in sandbox if possible).
+8. Rework Qwen patching:
+   - Write `qwen-rg-wrapper.js` into the Qwen package root (not external config dir) or into a safe `scripts/` subpath inside the package.
+   - Compute relative import path from `dist/index.js` to the wrapper and inject:
+     ```
+     import { runRipgrep } from '<REL_REL_PATH>';
+     global.runRipgrep = runRipgrep;
+     ```
+   - Ensure the wrapper and injection are idempotent.
+9. Postinstall merging:
+   - Implement a safe merge function:
+     - Load package.json as JSON,
+     - Build `new_cmd = "node ./<relative-path-to-autopatch.js>"`,
+     - If `postinstall` missing — set to `new_cmd`.
+     - If `postinstall` exists and already includes `new_cmd` — do nothing.
+     - Else set to `new_cmd + " && (" + original + ")"`.
+     - Write package.json atomically and back it up.
+10. Autopatch scripts:
+    - Generate small, readable JS scripts that perform the same patch actions at postinstall time — but ensure their content is syntactically correct and free of broken escaping.
+    - Place the autopatch script inside the package directory (and reference with relative path in package.json). Make it executable.
+11. Idempotence:
+    - Every operation must check if it's already applied and skip if so.
+    - Patched files must include `// patched-by-termux_cli_manager` and autopatch scripts must include a header comment explaining purpose.
+12. Dry-run and --yes:
+    - `--dry-run` should simulate everything and show diffs (use Python's difflib to print unified diffs).
+    - `--yes` auto-confirms prompts.
+13. Logging:
+    - Implement RotatingFileHandler, include DEBUG mode (`-v`) and write clear structured logs.
+14. Verification & Acceptance tests:
+    - After patching in non-dry-run mode, auto-run `verify_gemini()` and `verify_qwen()` and report success/failure with captured stdout/stderr.
+    - Provide a `--self-check` or `--run-tests` flag to run the test suite.
+15. Deliverables:
+    - A single, cleaned `termux_cli_manager.py` (replace the uploaded file).
+    - A `tests/` directory containing:
+      - `test_dry_run_patch.py` (unit/integration style)
+      - `test_syntax.py` (ensures file compiles)
+      - `test_idempotence.py` (run patch twice and assert no duplicate changes)
+    - A `CHANGELOG.md` describing every fix with file-citation references (use the citation tokens from the handover).
+    - A `README.md` with usage, flags, and safety warnings.
+
+**ACCEPTANCE CRITERIA (must pass ALL to be accepted)**
+1. `python -m py_compile termux_cli_manager.py` exits 0.
+2. `flake8 termux_cli_manager.py` returns 0 (no errors). If flake8 isn't available in environment, run `pylint` and achieve score > 8.0.
+3. Running `python termux_cli_manager.py --dry-run --patch-both` produces no filesystem changes and prints clear diffs.
+4. Running the patched script in a controlled test (using the provided tests) results in:
+   - JS files containing `// patched-by-termux_cli_manager`.
+   - package.json containing the autopatch `postinstall` command (idempotent).
+   - `verify_gemini()` returns True in the simulated environment.
+5. Provide a short audit log (plain text) that lists:
+   - files modified,
+   - backups created with timestamps,
+   - precise patch summary (line numbers and brief diff),
+   - whether verification passed.
+
+**ENFORCEMENT / TONE**
+- Be strict. No half-solutions. If you cannot make the cargo build reliably work on all Termux devices, implement graceful failure and instructions for manual steps — but do not ship a broken "attempted build" flow.
+- Produce comprehensive tests; failing tests = failing delivery.
+- Provide the final script and the tests as files. Return instructions to run tests locally.
+
+**REFERENCE SNIPPETS FROM UPLOADED FILE (read them; they show the typical problems)**
+- Variable order & top-of-file duplication examples. fileciteturn2file5
+- Helpers & `safe_write` implementation (needs consolidation). fileciteturn2file12
+- Broken JS autopatch generation and escaped strings. fileciteturn2file18 fileciteturn2file7
+- Qwen autopatch incomplete lines (trailing dots). fileciteturn2file10
+- Duplicate top-level variants of the script (multiple head blocks). fileciteturn2file16
+
+**FINAL NOTE**
+This is not a "make it work enough" task. It's a "make it correct, testable, auditable" task. Deliver a single Python script and an automated test harness. Document every change.
+
+Failure to meet the acceptance criteria — or returning a patched script that still has syntax errors, broken string escapes, or idempotence issues — will be rejected.
+
+Now: read `/mnt/data/termux_cli_manager.py`, produce a plan, then implement, run the test suite, and return the patched files (`termux_cli_manager.py`, `tests/*`, `CHANGELOG.md`, `README.md`) as downloadable artifacts. Good luck.

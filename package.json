@@ -1,0 +1,42 @@
+{
+  "name": "tcm",
+  "version": "1.0.0",
+  "description": "A comprehensive manager and fixer for Gemini CLI and Qwen CLI on Termux (Android)",
+  "main": "termux_cli_manager.py",
+  "scripts": {
+    "start": "python3 termux_cli_manager.py",
+    "install": "bash setup.sh",
+    "test": "python3 termux_cli_manager.py --verify"
+  },
+  "keywords": [
+    "termux",
+    "android",
+    "cli",
+    "gemini",
+    "qwen",
+    "ripgrep",
+    "patch"
+  ],
+  "author": "Frederick Abraham",
+  "license": "MIT",
+  "dependencies": {
+    "python": ">=3.0.0",
+    "nodejs": ">=12.0.0",
+    "npm": ">=6.0.0",
+    "ripgrep": ">=13.0.0"
+  },
+  "directories": {
+    "doc": "docs",
+    "bin": "."
+  },
+  "files": [
+    "termux_cli_manager.py",
+    "setup.sh",
+    "install.sh",
+    "README.md",
+    "USAGE_GUIDE.md",
+    "TECHNICAL_DOCS.md",
+    "PACKAGE.md",
+    "VERSION.json"
+  ]
+}

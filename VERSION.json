@@ -1,0 +1,19 @@
+{
+  "version": "1.0.0",
+  "release_date": "2025-09-23",
+  "changelog": [
+    "Initial release",
+    "Support for Gemini CLI and Qwen CLI installation",
+    "Android-specific patches for ripgrep compatibility",
+    "Auto-patching mechanism to survive npm updates",
+    "Node-gyp fix for Android compilation issues",
+    "Interactive menu and CLI flags support",
+    "Backup system to preserve original files",
+    "Dependency checking and installation",
+    "File-based logging for troubleshooting",
+    "Configuration file support",
+    "Version selection for installations",
+    "Verification of installations",
+    "Rollback capabilities"
+  ]
+}
