@@ -207,9 +207,26 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
 
+## Testing
+
+The script includes a comprehensive test suite in the `tests/` directory:
+
+```bash
+# Run all tests
+python -m pytest tests/ -v
+
+# Run specific test
+python -m pytest tests/test_syntax.py
+```
+
+The test suite includes:
+- Syntax verification (`test_syntax.py`)
+- Dry-run functionality tests (`test_dry_run_patch.py`)
+- Idempotence verification (`test_idempotence.py`)
+
 ## Author
 
-Created by developers who faced the challenge of running AI CLI tools on Android Termux and wanted to provide a robust, user-friendly solution for the community.
+Created by Frederick Abraham as an open-source solution for the community.
 
 ## Acknowledgments
 

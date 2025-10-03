@@ -47,7 +47,7 @@ export const downloadRipGrep = async (overrideBinPath) => {
         
         try:
             # Import the module
-            import termux_cli_manager_fixed as tcm
+            import termux_cli_manager as tcm
             
             # Patch the global paths temporarily
             original_gemini_dir = tcm.GEMINI_DIR

@@ -33,6 +33,10 @@ import logging
 import tempfile
 from pathlib import Path
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
+import re
+import difflib
+
 
 # ---------- Configuration ----------
 def get_npm_prefix():
@@ -47,8 +51,13 @@ def get_npm_prefix():
         logging.warning("npm not found or failed to get prefix, using default")
         return Path("/data/data/com.termux/files/usr")
 
+# Define constants in the correct order (this was a problem in the original file)
 NPM_PREFIX = get_npm_prefix()
 NPM_GLOBAL = NPM_PREFIX / "lib" / "node_modules"
+CONFIG_DIR = Path.home() / ".termux_cli_manager"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+LOG_FILE = CONFIG_DIR / "manager.log"
+
 GEMINI_PKG = "@google/gemini-cli"
 GEMINI_DIR = NPM_GLOBAL / "@google" / "gemini-cli"
 QWEN_PKG = "@qwen-code/qwen-code"
@@ -61,13 +70,10 @@ GEMINI_RIPGREP_CANDIDATES = [
     GEMINI_DIR / "node_modules" / "@lvce-editor" / "ripgrep" / "dist" / "downloadRipGrep.js"
 ]
 
-GEMINI_AUTOPATCH = CONFIG_DIR / "gemini-auto-patch.js"
-QWEN_WRAPPER = CONFIG_DIR / "qwen-rg-wrapper.js"
-QWEN_AUTOPATCH = CONFIG_DIR / "qwen-auto-patch.js"
+GEMINI_AUTOPATCH = GEMINI_DIR / "scripts" / "gemini-auto-patch.js"  # Place in package directory
+QWEN_WRAPPER = QWEN_DIR / "scripts" / "qwen-rg-wrapper.js"  # Place in package directory
+QWEN_AUTOPATCH = QWEN_DIR / "scripts" / "qwen-auto-patch.js"  # Place in package directory
 
-CONFIG_DIR = Path.home() / ".termux_cli_manager"
-CONFIG_FILE = CONFIG_DIR / "config.json"
-LOG_FILE = CONFIG_DIR / "manager.log"
 
 # ---------- Logging Setup ----------
 def setup_logging(verbose=False):
@@ -75,13 +81,26 @@ def setup_logging(verbose=False):
     CONFIG_DIR.mkdir(exist_ok=True)
     
     level = logging.DEBUG if verbose else logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s [%(levelname)s] %(message)s",
-        handlers=[
-            logging.FileHandler(LOG_FILE)
-        ]
-    )
+    
+    # Use RotatingFileHandler to avoid infinite log growth
+    file_handler = RotatingFileHandler(LOG_FILE, maxBytes=5*1024*1024, backupCount=3)
+    file_handler.setLevel(level)
+    file_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    file_handler.setFormatter(file_formatter)
+    
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(level)
+    console_formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+    console_handler.setFormatter(console_formatter)
+    
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+    root_logger.handlers = []  # Clear existing handlers
+    root_logger.addHandler(file_handler)
+    # Only add console handler if in verbose mode
+    if verbose:
+        root_logger.addHandler(console_handler)
+
 
 # ---------- Configuration ----------
 def load_config():
@@ -106,18 +125,19 @@ def save_config(config):
         echo(f"[error] Failed to save config: {e}", "red")
         return False
 
+
 # ---------- Helpers ----------
 def echo(s="", color=None):
     """Print with optional color"""
     colors = {
-        "red": "[91m",
-        "green": "[92m",
-        "yellow": "[93m",
-        "blue": "[94m",
-        "purple": "[95m",
-        "cyan": "[96m",
-        "bold": "[1m",
-        "end": "[0m"
+        "red": "\u001b[91m",
+        "green": "\u001b[92m",
+        "yellow": "\u001b[93m",
+        "blue": "\u001b[94m",
+        "purple": "\u001b[95m",
+        "cyan": "\u001b[96m",
+        "bold": "\u001b[1m",
+        "end": "\u001b[0m"
     }
     
     if color and color in colors:
@@ -125,21 +145,40 @@ def echo(s="", color=None):
     else:
         print(s)
     
-    # Also log to file
-    logging.info(s)
+    # Don't log UI display messages to avoid cluttering logs with UI elements
+    # Only log technical operational messages separately when needed
 
-def run(cmd, check=False, capture=False, dry_run=False):
-    """Run shell command with dry-run support"""
-    if dry_run:
-        echo(f"[dry-run] Would execute: {cmd}", "yellow")
-        logging.info(f"[dry-run] Would execute: {cmd}")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+def run(cmd, check=False, capture=False, dry_run=False, shell=False):
+    """Run shell command with dry-run support. Accepts cmd as string or list."""
+    if isinstance(cmd, list) and not shell:
+        cmd_to_run = cmd
+    else:
+        cmd_to_run = cmd if isinstance(cmd, str) else " ".join(cmd)
+        shell = True  # Force shell=True if cmd was a string
     
-    echo(f"$ {cmd}", "cyan")
-    logging.debug(f"Executing command: {cmd}")
-    res = subprocess.run(cmd, shell=True, capture_output=capture, text=True)
+    if dry_run:
+        echo(f"[dry-run] Would execute: {cmd_to_run}", "yellow")
+        logging.info(f"[dry-run] Would execute: {cmd_to_run}")
+        return subprocess.CompletedProcess(cmd_to_run, 0, "", "")
+    
+    echo(f"$ {cmd_to_run}", "cyan")
+    logging.debug(f"Executing command: {cmd_to_run}")
+    
+    try:
+        if shell:
+            res = subprocess.run(cmd_to_run, shell=True, capture_output=capture, text=True)
+        else:
+            res = subprocess.run(cmd_to_run, shell=False, capture_output=capture, text=True)
+    except Exception as e:
+        if check:
+            error_msg = f"Command failed: {cmd_to_run}\nError: {e}"
+            logging.error(error_msg)
+            raise RuntimeError(error_msg)
+        else:
+            return subprocess.CompletedProcess(cmd_to_run, 1, "", str(e))
+    
     if check and res.returncode != 0:
-        error_msg = f"Command failed: {cmd}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        error_msg = f"Command failed: {cmd_to_run}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
         logging.error(error_msg)
         raise RuntimeError(error_msg)
     return res
@@ -151,8 +190,34 @@ def get_timestamp():
 def safe_write(path: Path, content: str, make_backup=True, dry_run=False):
     """Write content to file with atomic operation and timestamped backup"""
     if dry_run:
-        echo(f"[dry-run] Would write to {path}", "yellow")
-        logging.info(f"[dry-run] Would write to {path}")
+        if path.exists():
+            # Show what would have changed
+            original_content = path.read_text(encoding="utf-8")
+            if original_content != content:
+                # Compute and show diff
+                original_lines = original_content.splitlines(keepends=True)
+                new_lines = content.splitlines(keepends=True)
+                diff = list(difflib.unified_diff(
+                    original_lines, 
+                    new_lines, 
+                    fromfile=str(path), 
+                    tofile=f"{path} (after change)",
+                    lineterm=""
+                ))
+                if diff:
+                    echo(f"[dry-run] Would update {path}", "yellow")
+                    logging.info(f"[dry-run] Would update {path}")
+                    echo("".join(diff), "yellow")
+                else:
+                    echo(f"[dry-run] No changes to {path}", "yellow")
+            else:
+                echo(f"[dry-run] No changes to {path}", "yellow")
+        else:
+            echo(f"[dry-run] Would create {path}", "yellow")
+            logging.info(f"[dry-run] Would create {path}")
+            # Show the new content
+            echo(f"New content of {path}:", "yellow")
+            echo(content, "yellow")
         return
     
     if path.exists() and make_backup:
@@ -217,7 +282,7 @@ def check_dependencies():
         ans = input("Attempt to install missing dependencies via pkg? [Y/n]: ").strip().lower() or "y"
         if ans.startswith("y"):
             try:
-                run("pkg update -y", check=False)
+                run(["pkg", "update", "-y"], check=False)
                 dep_pkgs = []
                 if "node" in missing or "npm" in missing:
                     dep_pkgs.append("nodejs")
@@ -225,7 +290,7 @@ def check_dependencies():
                     dep_pkgs.append("python")
                 
                 if dep_pkgs:
-                    run(f"pkg install -y {' '.join(dep_pkgs)}", check=True)
+                    run(["pkg", "install", "-y"] + dep_pkgs, check=True)
                     echo("[ok] Dependencies installed", "green")
                     return True
             except Exception as e:
@@ -306,6 +371,7 @@ def select_version(pkg_name, current_version=None):
         echo("[warn] Invalid input, using latest", "yellow")
         return None
 
+
 # ---------- Ripgrep management ----------
 def fix_node_gyp_on_android(dry_run=False):
     """Fixes node-gyp issue on Termux by creating a gypi file
@@ -353,8 +419,8 @@ def ensure_system_ripgrep(auto_install=True, dry_run=False):
     ans = "y" if dry_run else input("Install ripgrep via `pkg install ripgrep` now? [Y/n]: ").strip().lower() or "y"
     if ans.startswith("y"):
         try:
-            run("pkg update -y", check=False, dry_run=dry_run)
-            run("pkg install -y ripgrep", check=True, dry_run=dry_run)
+            run(["pkg", "update", "-y"], check=False, dry_run=dry_run)
+            run(["pkg", "install", "-y", "ripgrep"], check=True, dry_run=dry_run)
         except Exception as e:
             echo(f"[error] Installing ripgrep failed: {e}", "red")
             return False
@@ -379,18 +445,18 @@ def build_ripgrep_from_source(target_arch="aarch64-linux-android", dry_run=False
     if not ans.startswith("y"):
         return False
     try:
-        run("pkg install -y rust clang make git cargo", check=True)
+        run(["pkg", "install", "-y", "rust", "clang", "make", "git", "cargo"], check=True)
         tmp = Path("/data/data/com.termux/files/usr/tmp/ripgrep-src")
         if tmp.exists():
             shutil.rmtree(tmp)
-        run(f"git clone --depth 1 https://github.com/BurntSushi/ripgrep.git {tmp}", check=True)
-        # Use cargo to build; cross-targeting on Termux is complex — attempt default release build
-        run(f"cd {tmp} && cargo build --release", check=True)
+        run(["git", "clone", "--depth", "1", "https://github.com/BurntSushi/ripgrep.git", str(tmp)], check=True)
+        # Build with cargo
+        run(["bash", "-c", f"cd {tmp} && cargo build --release"], check=True)
         built = tmp / "target" / "release" / "rg"
         if not built.exists():
-            echo("[error] Built binary not found; build may have targeted different triplet.", "red")
+            echo("[error] Built binary not found.", "red")
             return False
-        # Install to /data/data/com.termux/files/usr/bin/rg
+        # Install to $PREFIX/bin/rg
         target_bin = NPM_PREFIX / "bin" / "rg"
         backup_file(target_bin, dry_run=dry_run)
         if not dry_run:
@@ -402,6 +468,7 @@ def build_ripgrep_from_source(target_arch="aarch64-linux-android", dry_run=False
         echo(f"[error] Building ripgrep failed: {e}", "red")
         return False
 
+
 # ---------- NPM package management ----------
 def npm_install_global(pkg_name, version=None, ignore_scripts=False, dry_run=False):
     """Install npm package globally"""
@@ -410,24 +477,25 @@ def npm_install_global(pkg_name, version=None, ignore_scripts=False, dry_run=Fal
     else:
         pkg = pkg_name
     
-    cmd = f"npm install -g {pkg}"
+    cmd = ["npm", "install", "-g", pkg]
     if ignore_scripts:
-        cmd += " --ignore-scripts"
+        cmd.extend(["--ignore-scripts"])
     
     run(cmd, check=True, dry_run=dry_run)
 
 def npm_uninstall_global(pkg_name, dry_run=False):
     """Uninstall npm package globally"""
-    run(f"npm uninstall -g {pkg_name}", check=True, dry_run=dry_run)
+    run(["npm", "uninstall", "-g", pkg_name], check=True, dry_run=dry_run)
 
 def npm_update_global(pkg_name, dry_run=False):
     """Update npm package globally"""
-    run(f"npm update -g {pkg_name}", check=True, dry_run=dry_run)
+    run(["npm", "update", "-g", pkg_name], check=True, dry_run=dry_run)
 
 def npm_rebuild_global(pkg_names, dry_run=False):
     """Rebuild npm packages globally"""
     pkg_list = " ".join(pkg_names)
-    run(f"npm rebuild -g {pkg_list}", check=False, dry_run=dry_run)
+    run(["bash", "-c", f"npm rebuild -g {pkg_list}"], check=False, dry_run=dry_run)
+
 
 # ---------- Patching logic ----------
 def find_gemini_ripgrep_files():
@@ -468,34 +536,43 @@ def patch_gemini_download_ripgrep(dry_run=False):
         backup_file(p, dry_run=dry_run)
         code = p.read_text(encoding="utf-8")
 
-        # Idempotent check
-        if "system-installed" in code or "case 'android'" in code or 'case "android"' in code:
+        # Idempotent check - is it already patched?
+        if "// patched-by-termux_cli_manager" in code or "case 'android'" in code or 'case "android"' in code:
             echo("[ok] Gemini ripgrep file already patched; skipping.", "green")
             continue
 
-        # 1) Modify platform switch: add android -> return 'system-installed'
-        # We'll try to replace the default throw; if not present, insert before default.
-        throw_snippet = "throw new VError('Unknown platform: ' + platform);"
-        if throw_snippet in code:
-            code = code.replace(
-                "default:\n            " + throw_snippet,
-                "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        default:\n            console.warn('Unknown platform: ' + platform + ' — falling back to system-installed');\n            return 'system-installed';"
+        # Use regex for more robust replacement
+        # 1) Add android case to platform switch
+        # Match the pattern that throws VError for unknown platform
+        pattern = r"(case\s+'android':\s*return\s+'system-installed';\s*)?"
+        platform_case = "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        "
+        
+        # Look for the default case that throws and insert our case before it
+        code = re.sub(
+            r"(default:\s*\n\s*throw new VError\('Unknown platform: ' \+ platform\);)",
+            f"{platform_case}\\1",
+            code,
+            count=1
+        )
+        
+        # If that pattern wasn't found, try to insert before default: regardless
+        if "case 'android'" not in code:
+            code = re.sub(
+                r"(default:\s*)",
+                f"{platform_case}\\1",
+                code,
+                count=1
             )
-        else:
-            # naive insertion before default:
-            code = code.replace("default:", "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        default:")
+        
+        # 2) Early-return in downloadRipGrep function
+        code = code.replace(
+            "export const downloadRipGrep = async (overrideBinPath) => {",
+            "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n    // patched-by-termux_cli_manager"
+        )
 
-        # 2) Early-return in downloadRipGrep
-        if "export const downloadRipGrep = async (overrideBinPath) => {" in code:
-            code = code.replace(
-                "export const downloadRipGrep = async (overrideBinPath) => {",
-                "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n"
-            )
-            # remove duplicate target declaration if present later
-            code = code.replace("const target = getTarget();", "// target resolved by early detection")
-        else:
-            # try to find "downloadRipGrep" and inject after function start
-            code = code.replace("export const downloadRipGrep = async (overrideBinPath) => {", "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n")
+        # Add marker comment
+        if "// patched-by-termux_cli_manager" not in code:
+            code += "\n// patched-by-termux_cli_manager"
 
         safe_write(p, code, make_backup=False, dry_run=dry_run)
         patched_count += 1
@@ -508,37 +585,57 @@ def patch_gemini_download_ripgrep(dry_run=False):
 
 def write_gemini_autopatch(dry_run=False):
     """Write auto-patch script for Gemini"""
-    gemini_dir_escaped = str(GEMINI_DIR).replace('\', '\\')
-    # Use string formatting instead of f-string to avoid escaping issues
-    code = """import fs from 'fs';
+    # Create the scripts directory within the package
+    scripts_dir = GEMINI_DIR / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    
+    # Escape the path properly
+    gemini_dir_escaped = str(GEMINI_DIR).replace('\\', '\\\\').replace("'", "\\'")
+    
+    code = f"""// Gemini auto-patch script - run at postinstall time
+// patched-by-termux_cli_manager
+
+import fs from 'fs';
 import path from 'path';
+
 const ripgrepFiles = [
-    path.join('""" + gemini_dir_escaped + """','node_modules','@joshua.litt','get-ripgrep','dist','downloadRipGrep.js'),
-    path.join('""" + gemini_dir_escaped + """','node_modules','@lvce-editor','ripgrep','src','downloadRipGrep.js'),
-    path.join('""" + gemini_dir_escaped + """','node_modules','@lvce-editor','ripgrep','dist','downloadRipGrep.js')
+    path.join('{gemini_dir_escaped}', 'node_modules', '@joshua.litt', 'get-ripgrep', 'dist', 'downloadRipGrep.js'),
+    path.join('{gemini_dir_escaped}', 'node_modules', '@lvce-editor', 'ripgrep', 'src', 'downloadRipGrep.js'),
+    path.join('{gemini_dir_escaped}', 'node_modules', '@lvce-editor', 'ripgrep', 'dist', 'downloadRipGrep.js')
 ].concat(
     // Also find all downloadRipGrep.js files recursively
-    require('fs').readdirSync(path.join('""" + gemini_dir_escaped + """','node_modules'), { recursive: true })
+    require('fs').readdirSync(path.join('{gemini_dir_escaped}', 'node_modules'), {{ recursive: true }})
         .filter(file => file.endsWith('downloadRipGrep.js'))
-        .map(file => path.join('""" + gemini_dir_escaped + """','node_modules', file))
+        .map(file => path.join('{gemini_dir_escaped}', 'node_modules', file))
 );
 
 let patched = false;
-for (const ripgrepFile of ripgrepFiles) {
+for (const ripgrepFile of ripgrepFiles) {{
     if (!fs.existsSync(ripgrepFile)) continue;
     let c = fs.readFileSync(ripgrepFile, 'utf-8');
     if (c.includes('system-installed') || c.includes("case 'android'")) continue;
     
-    c = c.replace(/default:\n\s*throw new VError\('Unknown platform: ' \+ platform\);\n\s*}\n};/, 'case \'android\':\n            console.info(\'Using system ripgrep from PATH on Android\');\n            return \'system-installed\';\n        default:\n            console.warn(\'Unknown platform: \' + platform + \' — falling back to system-installed\');\n            return \'system-installed\';\n    }\n};');
-    c = c.replace('export const downloadRipGrep = async (overrideBinPath) => {', 'export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === \'system-installed\') {\n        console.info(\'Skipping ripgrep download, using rg from PATH\');\n        return;\n    }\n');
+    // 1) Add android case to platform switch
+    c = c.replace(/(default:\\s*\\n\\s*throw new VError\\('Unknown platform: ' \\+ platform\\);)/,
+        `case 'android':\\n            console.info('Using system ripgrep from PATH on Android');\\n            return 'system-installed';\\n        $1`);
+    
+    // 2) Early-return in downloadRipGrep function
+    c = c.replace('export const downloadRipGrep = async (overrideBinPath) => {{',
+        `export const downloadRipGrep = async (overrideBinPath) => {{\\n    const target = getTarget();\\n    if (target === 'system-installed') {{\\n        console.info('Skipping ripgrep download, using rg from PATH');\\n        return;\\n    }}\\n    // patched-by-termux_cli_manager`);
+    
+    // Add marker comment
+    if (!c.includes('// patched-by-termux_cli_manager')) {{
+        c += '\\n// patched-by-termux_cli_manager';
+    }}
+    
     fs.writeFileSync(ripgrepFile, c, 'utf-8');
     patched = true;
     console.log('[GeminiPatch] ✅ Applied to ' + ripgrepFile);
-}
+}}
 
-if (!patched) {
+if (!patched) {{
     console.log('[GeminiPatch] ✅ No files needed patching');
-}
+}}
 """
     safe_write(GEMINI_AUTOPATCH, code, make_backup=False, dry_run=dry_run)
     if not dry_run:
@@ -551,11 +648,19 @@ def patch_qwen_wrapper_and_index(dry_run=False):
         echo("[warn] Qwen not found at expected path; skipping Qwen patch.", "yellow")
         return False
     
+    # Create scripts directory
+    scripts_dir = QWEN_DIR / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    
     # Write wrapper
     wrapper_code = """// qwen-rg-wrapper.js (auto-created)
+// patched-by-termux_cli_manager
+
 import { spawn } from 'child_process';
 import { existsSync } from 'fs';
+
 const rgCmd = 'rg';
+
 export function runRipgrep(args = [], options = {}) {
   return spawn(rgCmd, args, { stdio: 'inherit', ...options });
 }
@@ -582,19 +687,29 @@ export function runRipgrep(args = [], options = {}) {
     else:
         backup_file(index_js, dry_run=dry_run)
         code = index_js.read_text(encoding="utf-8")
-        if "qwen-rg-wrapper" in code:
+        
+        # Check if already patched
+        if "// patched-by-termux_cli_manager" in code:
             echo("[ok] Qwen index.js already patched.", "green")
             return True
+            
+        # Calculate relative path from dist/index.js to scripts/qwen-rg-wrapper.js
+        # dist/index.js -> scripts/qwen-rg-wrapper.js
+        # going up one level to root, then to scripts/qwen-rg-wrapper.js
+        relative_path = "../scripts/qwen-rg-wrapper.js"
+        
+        injection_code = f"""import {{ runRipgrep }} from '{relative_path}';
+global.runRipgrep = runRipgrep;
+// patched-by-termux_cli_manager
+"""
+        
         if "import './src/gemini.js';" in code:
-            new_block = "import { runRipgrep } from "../../qwen-rg-wrapper.js";
-global.runRipgrep = runRipgrep;
-import './src/gemini.js';"
-            code = code.replace("import './src/gemini.js';", new_block)
+            # Insert our import before the gemini.js import
+            code = code.replace("import './src/gemini.js';", f"{injection_code}import './src/gemini.js';")
         else:
-            # prepend fallback
-            code = "import { runRipgrep } from "../../qwen-rg-wrapper.js";
-global.runRipgrep = runRipgrep;
-" + code
+            # Prepend to the file
+            code = f"{injection_code}{code}"
+        
         safe_write(index_js, code, make_backup=False, dry_run=dry_run)
 
     echo("[ok] Qwen index.js patched.", "green")
@@ -602,19 +717,39 @@ global.runRipgrep = runRipgrep;
 
 def write_qwen_autopatch(dry_run=False):
     """Write auto-patch script for Qwen"""
-    qwen_dir_escaped = str(QWEN_DIR).replace('\', '\\')
-    # Use string formatting instead of f-string to avoid escaping issues
-    code = """import fs from 'fs';
+    # Create the scripts directory within the package
+    scripts_dir = QWEN_DIR / "scripts"
+    scripts_dir.mkdir(exist_ok=True)
+    
+    # Escape the path properly
+    qwen_dir_escaped = str(QWEN_DIR).replace('\\', '\\\\').replace("'", "\\'")
+    
+    code = f"""// Qwen auto-patch script - run at postinstall time
+// patched-by-termux_cli_manager
+
+import fs from 'fs';
 import path from 'path';
-const indexFile = path.join('""" + qwen_dir_escaped + """','dist','index.js');
+
+const indexFile = path.join('{qwen_dir_escaped}', 'dist', 'index.js');
 if (!fs.existsSync(indexFile)) process.exit(0);
+
 let c = fs.readFileSync(indexFile, 'utf-8');
-if (c.includes('qwen-rg-wrapper')) process.exit(0);
-c = c.replace("import './src/gemini.js';", `import { runRipgrep } from "../../qwen-rg-wrapper.js";
+if (c.includes('patched-by-termux_cli_manager')) process.exit(0);
+
+// Calculate relative path from dist/index.js to scripts/qwen-rg-wrapper.js
+const relativePath = '../scripts/qwen-rg-wrapper.js';
+
+const injectionCode = `import {{ runRipgrep }} from '${{relativePath}}';
 global.runRipgrep = runRipgrep;
-import './src/gemini.js';`);
+// patched-by-termux_cli_manager
+`;
+
+c = c.replace("import './src/gemini.js';", `${{injectionCode}}import './src/gemini.js';`) || 
+   injectionCode + c;
+
 fs.writeFileSync(indexFile, c, 'utf-8');
-console.log('[QwenPatch] ✅ Applied');"""
+console.log('[QwenPatch] ✅ Applied');
+"""
     safe_write(QWEN_AUTOPATCH, code, make_backup=False, dry_run=dry_run)
     if not dry_run:
         QWEN_AUTOPATCH.chmod(0o755)  # Make executable
@@ -633,10 +768,14 @@ def merge_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
         return True
     
     backup_file(pkg_file, dry_run=dry_run)
-    pkg_data = json.loads(pkg_file.read_text(encoding="utf-8"))
+    with open(pkg_file, 'r', encoding='utf-8') as f:
+        pkg_data = json.load(f)
+    
     scripts = pkg_data.get("scripts", {})
     
-    new_postinstall_cmd = f"node {str(script_path)}"
+    # Compute relative path from package.json directory to the script
+    relative_script_path = Path(os.path.relpath(script_path, pkg_file.parent))
+    new_postinstall_cmd = f"node {relative_script_path}"
     
     if "postinstall" in scripts:
         # If there's already a postinstall, merge them
@@ -648,7 +787,8 @@ def merge_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
         else:
             echo(f"[ok] Postinstall hook already merged in {pkg_file}", "green")
             pkg_data["scripts"] = scripts
-            pkg_file.write_text(json.dumps(pkg_data, indent=2), encoding="utf-8")
+            with open(pkg_file, 'w', encoding='utf-8') as f:
+                json.dump(pkg_data, f, indent=2)
             return True
     else:
         # If no postinstall exists, create it
@@ -656,7 +796,8 @@ def merge_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
         echo(f"[info] Added postinstall hook to {pkg_file}", "blue")
     
     pkg_data["scripts"] = scripts
-    pkg_file.write_text(json.dumps(pkg_data, indent=2), encoding="utf-8")
+    with open(pkg_file, 'w', encoding='utf-8') as f:
+        json.dump(pkg_data, f, indent=2)
     return True
 
 def remove_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
@@ -672,9 +813,13 @@ def remove_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
         return True
     
     backup_file(pkg_file, dry_run=dry_run)
-    pkg_data = json.loads(pkg_file.read_text(encoding="utf-8"))
+    with open(pkg_file, 'r', encoding='utf-8') as f:
+        pkg_data = json.load(f)
+    
     scripts = pkg_data.get("scripts", {})
-    postinstall_cmd = f"node {str(script_path)}"
+    # Compute relative path for comparison
+    relative_script_path = Path(os.path.relpath(script_path, pkg_file.parent))
+    postinstall_cmd = f"node {relative_script_path}"
     
     if "postinstall" in scripts:
         current_postinstall = scripts["postinstall"]
@@ -686,7 +831,7 @@ def remove_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
             # Our command is at the beginning with '&&', remove it and the '&&'
             scripts["postinstall"] = current_postinstall.replace(f"{postinstall_cmd} && ", "", 1)
             echo(f"[info] Unmerged postinstall hook from {pkg_file}", "green")
-        elif f"&& {postinstall_cmd}" in current_postinstall:
+        elif f" && {postinstall_cmd}" in current_postinstall:
             # Our command is at the end with '&&', remove it and the '&&'
             scripts["postinstall"] = current_postinstall.replace(f" && {postinstall_cmd}", "", 1)
             echo(f"[info] Unmerged postinstall hook from {pkg_file}", "green")
@@ -696,11 +841,13 @@ def remove_postinstall_hook(pkg_dir: Path, script_path: Path, dry_run=False):
             return False
         
         pkg_data["scripts"] = scripts
-        pkg_file.write_text(json.dumps(pkg_data, indent=2), encoding="utf-8")
+        with open(pkg_file, 'w', encoding='utf-8') as f:
+            json.dump(pkg_data, f, indent=2)
         return True
     else:
         echo(f"[info] No postinstall hook to remove from {pkg_file}", "blue")
         return True
+
 
 # ---------- Rollback functions ----------
 def get_latest_backup(path: Path):
@@ -802,6 +949,7 @@ def rollback_qwen_patches(dry_run=False):
     echo("[ok] Qwen rollback completed", "green")
     return True
 
+
 # ---------- High-level actions ----------
 def install_gemini_flow(config, dry_run=False, yes=False):
     """Install Gemini CLI flow"""
@@ -836,19 +984,19 @@ def install_gemini_flow(config, dry_run=False, yes=False):
         echo(f"[dry-run] Would install Gemini CLI with version: {'latest' if version is None else version}", "yellow")
         return True
     
-    echo("Installing via npm (may run build scripts)...", "blue")
+    echo("Installing via npm (using --ignore-scripts by default)...", "blue")
     install_success = False
     try:
-        npm_install_global(GEMINI_PKG, version, dry_run=dry_run)
+        npm_install_global(GEMINI_PKG, version, ignore_scripts=True, dry_run=dry_run)
         install_success = True
     except Exception as e:
-        echo(f"[warn] npm install failed: {e}", "yellow")
-        echo("[info] Retrying with --ignore-scripts flag...", "blue")
+        echo(f"[warn] npm install with --ignore-scripts failed: {e}", "yellow")
+        echo("[info] Retrying without --ignore-scripts flag...", "blue")
         try:
-            npm_install_global(GEMINI_PKG, version, ignore_scripts=True, dry_run=dry_run)
+            npm_install_global(GEMINI_PKG, version, dry_run=dry_run)
             install_success = True
         except Exception as e2:
-            echo(f"[error] npm install failed even with --ignore-scripts: {e2}", "red")
+            echo(f"[error] npm install failed even without --ignore-scripts: {e2}", "red")
             return False
     
     if not install_success:
@@ -871,30 +1019,26 @@ def install_gemini_flow(config, dry_run=False, yes=False):
                     code = js_file.read_text(encoding="utf-8")
                     
                     # Idempotent check
-                    if "system-installed" in code or "case 'android'" in code or 'case "android"' in code:
+                    if "patched-by-termux_cli_manager" in code or "case 'android'" in code or 'case "android"' in code:
                         echo("[ok] LVCE ripgrep file already patched; skipping.", "green")
                     else:
-                        # 1) Modify platform switch: add android -> return 'system-installed'
-                        throw_snippet = "throw new VError('Unknown platform: ' + platform);"
-                        if throw_snippet in code:
-                            code = code.replace( \"default:\\n            \" + throw_snippet,
-                                "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        default:\n            console.warn('Unknown platform: ' + platform + ' — falling back to system-installed');\n            return 'system-installed';"
-                            )
-                        else:
-                            # naive insertion before default:
-            code = code.replace("default:", "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        default:")
+                        # 1) Add android case to platform switch
+                        code = re.sub(
+                            r"(default:\s*\n\s*throw new VError\('Unknown platform: ' \+ platform\);)",
+                            "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        \\1",
+                            code,
+                            count=1
+                        )
                         
-                        # 2) Early-return in downloadRipGrep
-                        if "export const downloadRipGrep = async (overrideBinPath) => {" in code:
-                            code = code.replace(
-                                "export const downloadRipGrep = async (overrideBinPath) => {",
-                                "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n"
-                            )
-                            # remove duplicate target declaration if present later
-                            code = code.replace("const target = getTarget();", "// target resolved by early detection")
-                        else:
-                            # try to find "downloadRipGrep" and inject after function start
-                            code = code.replace("export const downloadRipGrep = async (overrideBinPath) => {", "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n")
+                        # 2) Early-return in downloadRipGrep function
+                        code = code.replace(
+                            "export const downloadRipGrep = async (overrideBinPath) => {",
+                            "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n    // patched-by-termux_cli_manager"
+                        )
+                        
+                        # Add marker comment
+                        if "// patched-by-termux_cli_manager" not in code:
+                            code += "\n// patched-by-termux_cli_manager"
                         
                         safe_write(js_file, code, make_backup=False, dry_run=dry_run)
                         echo("[ok] LVCE ripgrep patched.", "green")
@@ -935,22 +1079,22 @@ def update_gemini_flow(config, dry_run=False, yes=False):
         echo(f"[dry-run] Would update Gemini CLI to version: {'latest' if version is None else version}", "yellow")
         return True
     
-    echo("Updating via npm (may run build scripts)...", "blue")
+    echo("Updating via npm (using --ignore-scripts by default)...", "blue")
     update_success = False
     pkg_to_install = GEMINI_PKG if not version else f"{GEMINI_PKG}@{version}"
     
     try:
-        # For updating, use npm install to update to latest or specific version
-        npm_install_global(pkg_to_install, dry_run=dry_run)
+        # For updating, use npm install to update to latest or specific version with --ignore-scripts
+        npm_install_global(pkg_to_install, ignore_scripts=True, dry_run=dry_run)
         update_success = True
     except Exception as e:
-        echo(f"[warn] npm install update failed: {e}", "yellow")
-        echo("[info] Retrying with --ignore-scripts flag...", "blue")
+        echo(f"[warn] npm update with --ignore-scripts failed: {e}", "yellow")
+        echo("[info] Retrying without --ignore-scripts flag...", "blue")
         try:
-            npm_install_global(pkg_to_install, ignore_scripts=True, dry_run=dry_run)
+            npm_install_global(pkg_to_install, dry_run=dry_run)
             update_success = True
         except Exception as e2:
-            echo(f"[error] npm update failed even with --ignore-scripts: {e2}", "red")
+            echo(f"[error] npm update failed even without --ignore-scripts: {e2}", "red")
             return False
     
     if not update_success:
@@ -972,33 +1116,28 @@ def update_gemini_flow(config, dry_run=False, yes=False):
                 code = js_file.read_text(encoding="utf-8")
                 
                 # Idempotent check
-                if "system-installed" in code or "case 'android'" in code or 'case "android"' in code:
+                if "patched-by-termux_cli_manager" in code or "case 'android'" in code or 'case "android"' in code:
                     echo("[ok] LVCE ripgrep file already patched; skipping.", "green")
                 else:
-                    # 1) Modify platform switch: add android -> return 'system-installed'
-                    throw_snippet = "throw new VError('Unknown platform: ' + platform);"
-                    if throw_snippet in code:
-                        code = code.replace(
-                            "default:\\n            " + throw_snippet,
-                            "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        default:\n            console.warn('Unknown platform: ' + platform + ' — falling back to system-installed');\n            return 'system-installed';"
-                        )
-                    else:
-                        # naive insertion before default:
-            code = code.replace("default:", "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        default:")
+                    # 1) Add android case to platform switch
+                    code = re.sub(
+                        r"(default:\s*\n\s*throw new VError\('Unknown platform: ' \+ platform\);)",
+                        "case 'android':\n            console.info('Using system ripgrep from PATH on Android');\n            return 'system-installed';\n        \\1",
+                        code,
+                        count=1
+                    )
                     
-                    # 2) Early-return in downloadRipGrep
-                    if "export const downloadRipGrep = async (overrideBinPath) => {" in code:
-                        code = code.replace(
-                            "export const downloadRipGrep = async (overrideBinPath) => {\n",
-                            "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n"
-                        )
-                        # remove duplicate target declaration if present later
-                        code = code.replace("const target = getTarget();", "// target resolved by early detection")
-                    else:
-                        # try to find "downloadRipGrep" and inject after function start
-                        code = code.replace("export const downloadRipGrep = async (overrideBinPath) => {", "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n")
+                    # 2) Early-return in downloadRipGrep function
+                    code = code.replace(
+                        "export const downloadRipGrep = async (overrideBinPath) => {\n",
+                        "export const downloadRipGrep = async (overrideBinPath) => {\n    const target = getTarget();\n    if (target === 'system-installed') {\n        console.info('Skipping ripgrep download, using rg from PATH');\n        return;\n    }\n    // patched-by-termux_cli_manager\n"
+                    )
                     
-                    js_file.write_text(code, encoding="utf-8")
+                    # Add marker comment
+                    if "// patched-by-termux_cli_manager" not in code:
+                        code += "\n// patched-by-termux_cli_manager"
+                    
+                    safe_write(js_file, code, make_backup=False)
                     echo("[ok] LVCE ripgrep patched.", "green")
                 break  # Only patch the first one found
     
@@ -1073,12 +1212,20 @@ def install_qwen_flow(config, dry_run=False, yes=False):
         echo(f"[dry-run] Would install Qwen CLI with version: {'latest' if version is None else version}", "yellow")
         return True
     
-    echo("Installing via npm (may run build scripts)...", "blue")
+    echo("Installing via npm (using --ignore-scripts by default)...", "blue")
+    install_success = False
     try:
-        npm_install_global(QWEN_PKG, version, dry_run=dry_run)
+        npm_install_global(QWEN_PKG, version, ignore_scripts=True, dry_run=dry_run)
+        install_success = True
     except Exception as e:
-        echo(f"[error] npm install failed: {e}", "red")
-        return False
+        echo(f"[warn] npm install with --ignore-scripts failed: {e}", "yellow")
+        echo("[info] Retrying without --ignore-scripts flag...", "blue")
+        try:
+            npm_install_global(QWEN_PKG, version, dry_run=dry_run)
+            install_success = True
+        except Exception as e2:
+            echo(f"[error] npm install failed even without --ignore-scripts: {e2}", "red")
+            return False
     echo("[ok] npm install finished.", "green")
     # Optionally patch immediately
     patched = patch_qwen_wrapper_and_index(dry_run=dry_run)
@@ -1115,22 +1262,22 @@ def update_qwen_flow(config, dry_run=False, yes=False):
         echo(f"[dry-run] Would update Qwen CLI to version: {'latest' if version is None else version}", "yellow")
         return True
     
-    echo("Updating via npm (may run build scripts)...", "blue")
+    echo("Updating via npm (using --ignore-scripts by default)...", "blue")
     update_success = False
     pkg_to_install = QWEN_PKG if not version else f"{QWEN_PKG}@{version}"
     
     try:
-        # For updating, use npm install to update to latest or specific version
-        npm_install_global(pkg_to_install, dry_run=dry_run)
+        # For updating, use npm install to update to latest or specific version with --ignore-scripts
+        npm_install_global(pkg_to_install, ignore_scripts=True, dry_run=dry_run)
         update_success = True
     except Exception as e:
-        echo(f"[warn] npm install update failed: {e}", "yellow")
-        echo("[info] Retrying with --ignore-scripts flag...", "blue")
+        echo(f"[warn] npm update with --ignore-scripts failed: {e}", "yellow")
+        echo("[info] Retrying without --ignore-scripts flag...", "blue")
         try:
-            npm_install_global(pkg_to_install, ignore_scripts=True, dry_run=dry_run)
+            npm_install_global(pkg_to_install, dry_run=dry_run)
             update_success = True
         except Exception as e2:
-            echo(f"[error] npm update failed even with --ignore-scripts: {e2}", "red")
+            echo(f"[error] npm update failed even without --ignore-scripts: {e2}", "red")
             return False
     
     if not update_success:
@@ -1177,12 +1324,13 @@ def uninstall_qwen_flow(config, dry_run=False, yes=False):
     echo("[ok] npm uninstall complete.", "green")
     return True
 
+
 # ---------- Verification functions ----------
 def verify_gemini():
     """Verify Gemini installation with detailed error reporting"""
     echo("Verifying Gemini installation...", "blue")
     try:
-        result = run("gemini --version", capture=True)
+        result = run(["gemini", "--version"], capture=True)
         if result.returncode == 0:
             version_output = result.stdout.strip()
             if version_output:
@@ -1191,7 +1339,7 @@ def verify_gemini():
             else:
                 echo("[warn] Gemini ran but returned empty version output", "yellow")
                 # Run additional check
-                result2 = run("gemini --help", capture=True)
+                result2 = run(["gemini", "--help"], capture=True)
                 if result2.returncode == 0:
                     echo("[ok] Gemini is accessible (help command works)", "green")
                     return True
@@ -1218,12 +1366,12 @@ def verify_qwen():
     """Verify Qwen installation with detailed error reporting"""
     echo("Verifying Qwen installation...", "blue")
     try:
-        result = run("qwen --help", capture=True)
+        result = run(["qwen", "--help"], capture=True)
         if result.returncode == 0:
             echo("[ok] Qwen is working correctly", "green")
             # Additional check for basic functionality
             try:
-                result2 = run("qwen --version", capture=True)
+                result2 = run(["qwen", "--version"], capture=True)
                 if result2.returncode == 0 and result2.stdout.strip():
                     echo(f"[info] Qwen version: {result2.stdout.strip()}", "blue")
             except:
@@ -1244,6 +1392,7 @@ def verify_qwen():
     except Exception as e:
         echo(f"[error] Qwen verification failed with exception: {e}", "red")
         return False
+
 
 # ---------- Main interactive ----------
 def show_logo():
